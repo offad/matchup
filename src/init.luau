@@ -9,6 +9,7 @@ local Promise = require(Packages.Promise)
 local Signal = require(Packages.Signal)
 local Trove = require(Packages.Trove)
 
+local Match = require(script.Match)
 local Matcher = require(script.Matcher)
 local Networking = require(script.Networking)
 local Queue = require(script.Queue)
@@ -392,6 +393,7 @@ function Matchup._handleRemoteMatch(
 end
 
 -- Re-export
+Matchup.Match = Match
 Matchup.Teleporter = Teleporter
 Matchup.Types = Types
 
