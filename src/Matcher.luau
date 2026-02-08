@@ -105,4 +105,117 @@ function Matcher.tryMatch(entries: { Types.QueueEntry }, subMode: string): (Type
 	return matchData, consumed
 end
 
+--[[
+	Faction-aware matching. Groups entries by faction, then checks if
+	enough factions have sufficient players (accounting for bench decay).
+
+	Algorithm:
+	  1. Group entries by faction name.
+	  2. For each faction, compute total players and oldest wait time.
+	  3. relaxedMinBench = max(0, minBenchSize - floor(waitTime / benchDecayRate))
+	  4. Required per faction = teamSize + relaxedMinBench
+	  5. Select numTeams factions that meet the requirement (longest-waiting first).
+	  6. Consume ALL entries for each selected faction (hub sends everyone).
+	  7. Build MatchData: teams[i] = all players from faction i.
+
+	Returns (MatchData?, consumedIndices?) — indices into the original entries array.
+]]
+function Matcher.tryMatchFaction(
+	entries: { Types.QueueEntry },
+	subMode: string,
+	minBenchSize: number,
+	benchDecayRate: number
+): (Types.MatchData?, { number }?)
+	if #entries == 0 then
+		return nil, nil
+	end
+
+	local teamSize, numTeams = Matcher.parseSubMode(subMode)
+
+	-- Group entries by faction
+	type FactionGroup = { indices: { number }, totalPlayers: number, oldestEnqueuedAt: number }
+	local factions: { [string]: FactionGroup } = {}
+
+	for i, entry in entries do
+		local faction = entry.faction
+		if not faction then
+			continue
+		end
+
+		if not factions[faction] then
+			factions[faction] = {
+				indices = {},
+				totalPlayers = 0,
+				oldestEnqueuedAt = entry.enqueuedAt,
+			}
+		end
+
+		local group = factions[faction]
+		table.insert(group.indices, i)
+		group.totalPlayers += #entry.players
+		if entry.enqueuedAt < group.oldestEnqueuedAt then
+			group.oldestEnqueuedAt = entry.enqueuedAt
+		end
+	end
+
+	-- Build sorted list of qualifying factions (longest wait first)
+	type FactionCandidate = { name: string, group: FactionGroup }
+	local candidates: { FactionCandidate } = {}
+	local now = os.clock()
+
+	for name, group in factions do
+		local waitTime = now - group.oldestEnqueuedAt
+		local relaxedMinBench = math.max(0, minBenchSize - math.floor(waitTime / benchDecayRate))
+		local required = teamSize + relaxedMinBench
+
+		if group.totalPlayers >= required then
+			table.insert(candidates, { name = name, group = group })
+		end
+	end
+
+	if #candidates < numTeams then
+		return nil, nil
+	end
+
+	-- Sort by oldest wait time descending (longest-waiting faction first)
+	table.sort(candidates, function(a, b)
+		return a.group.oldestEnqueuedAt < b.group.oldestEnqueuedAt
+	end)
+
+	-- Select the first numTeams qualifying factions
+	local teams: { { Player } } = {}
+	local consumed: { number } = {}
+
+	for t = 1, numTeams do
+		local candidate = candidates[t]
+		local teamPlayers: { Player } = {}
+
+		for _, idx in candidate.group.indices do
+			local entry = entries[idx]
+			for _, player in entry.players do
+				table.insert(teamPlayers, player)
+			end
+			table.insert(consumed, idx)
+		end
+
+		teams[t] = teamPlayers
+	end
+
+	-- Sort consumed indices ascending for consistent removal
+	table.sort(consumed)
+
+	local first = entries[consumed[1]]
+	local matchData: Types.MatchData = {
+		id = HttpService:GenerateGUID(false),
+		mode = first.mode,
+		subMode = first.subMode,
+		teams = teams,
+		region = first.region,
+		createdAt = os.clock(),
+	}
+
+	logger:AtInfo():Log(`Faction match formed: {matchData.id} ({first.mode}/{first.subMode}) with {numTeams} factions`)
+	return matchData, consumed
+end
+
 return Matcher

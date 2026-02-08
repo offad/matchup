@@ -10,6 +10,7 @@ local Signal = require(Packages.Signal)
 local Trove = require(Packages.Trove)
 
 local Match = require(script.Match)
+local MatchStore = require(script.MatchStore)
 local Matcher = require(script.Matcher)
 local Networking = require(script.Networking)
 local Queue = require(script.Queue)
@@ -34,10 +35,14 @@ export type Matchup = typeof(setmetatable(
 		_defaultElo: number,
 		_crossServer: boolean,
 		_gamePlaceId: number,
+		_minBenchSize: number,
+		_benchDecayRate: number,
 		_queue: typeof(Queue.new()),
 		_remoteQueue: typeof(RemoteQueue.new()),
+		_matchStore: typeof(MatchStore.new()),
 		_networking: typeof(Networking.new("")),
 		_region: typeof(Region.new()),
+		_gamePlaceResolver: ((mode: string, subMode: string) -> number)?,
 		_running: boolean,
 		_pollPromise: any?,
 		_trove: typeof(Trove.new()),
@@ -58,6 +63,8 @@ export type Matchup = typeof(setmetatable(
 		defaultElo = 1000,
 		crossServer = true,
 		queueExpiration = 1200,
+		minBenchSize = 3,
+		benchDecayRate = 30,
 	})
 ]]
 function Matchup.new(config: Types.MatchupConfig?): Matchup
@@ -69,11 +76,15 @@ function Matchup.new(config: Types.MatchupConfig?): Matchup
 	self._defaultElo = cfg.defaultElo or 1000
 	self._crossServer = if cfg.crossServer ~= nil then cfg.crossServer else true
 	self._gamePlaceId = cfg.gamePlaceId or game.PlaceId
+	self._minBenchSize = cfg.minBenchSize or 0
+	self._benchDecayRate = cfg.benchDecayRate or 30
 
 	self._queue = Queue.new()
 	self._remoteQueue = RemoteQueue.new(cfg.queueExpiration)
+	self._matchStore = MatchStore.new(cfg.matchExpiration)
 	self._networking = Networking.new(self._serverId)
 	self._region = Region.new()
+	self._gamePlaceResolver = nil
 	self._running = false
 	self._pollPromise = nil
 	self._activeQueueKeys = {}
@@ -112,8 +123,10 @@ end
 
 	matchup:QueuePlayer(player, "Ranked", "1v1", 1200)
 	matchup:QueuePlayer({ player1, player2 }, "Ranked", "2v2", 1300)
+	matchup:QueuePlayer(player, "Ranked", "2v2", 1200, "Soul Reapers")
 
 	ELO is optional; defaults to config.defaultElo (1000).
+	Faction is optional; when set, enables faction-based matching.
 	Returns a Promise<QueueEntry>.
 ]]
 function Matchup.QueuePlayer(
@@ -121,7 +134,8 @@ function Matchup.QueuePlayer(
 	playerOrPlayers: Player | { Player },
 	mode: string,
 	subMode: string,
-	elo: number?
+	elo: number?,
+	faction: string?
 )
 	local players: { Player } = if typeof(playerOrPlayers) == "Instance"
 		then { playerOrPlayers :: Player }
@@ -134,10 +148,13 @@ function Matchup.QueuePlayer(
 		end
 	end
 
-	-- Reject if the group is too large for the sub-mode
-	local teamSize, _numTeams = Matcher.parseSubMode(subMode)
-	if #players > teamSize then
-		return Promise.reject(`Group size ({#players}) exceeds team size ({teamSize}) for sub-mode "{subMode}"`)
+	-- Non-faction mode: reject if group exceeds team size
+	-- Faction mode: game server handles the split, so no group size check
+	if not faction then
+		local teamSize, _numTeams = Matcher.parseSubMode(subMode)
+		if #players > teamSize then
+			return Promise.reject(`Group size ({#players}) exceeds team size ({teamSize}) for sub-mode "{subMode}"`)
+		end
 	end
 
 	return self._region:getRegion(players[1]):andThen(function(region: number)
@@ -152,6 +169,7 @@ function Matchup.QueuePlayer(
 			elo = elo or self._defaultElo,
 			region = region,
 			enqueuedAt = os.clock(),
+			faction = faction,
 		}
 
 		-- Local queue (for tracking + local-only matching fallback)
@@ -204,6 +222,20 @@ function Matchup.StopQueue(self: Matchup, playerOrPlayers: Player | { Player })
 			end
 		end
 	end
+end
+
+--[[
+	Set a callback that resolves the game placeId for a match.
+	Called during cross-server matching before reserving a server.
+	Falls back to the config gamePlaceId if not set.
+
+	matchup:SetGamePlaceResolver(function(mode, subMode)
+		if subMode == "2v2" then return 123456789 end
+		return 987654321
+	end)
+]]
+function Matchup.SetGamePlaceResolver(self: Matchup, fn: (mode: string, subMode: string) -> number)
+	self._gamePlaceResolver = fn
 end
 
 -- ============================================================================
@@ -265,8 +297,23 @@ function Matchup.Destroy(self: Matchup)
 	self._trove:Destroy()
 	self._queue:destroy()
 	self._remoteQueue:destroy()
+	self._matchStore:destroy()
 	self._networking:destroy()
 	self._region:destroy()
+end
+
+-- ============================================================================
+-- Internal: detect faction mode
+-- ============================================================================
+
+-- Check if any entry in the list has a faction set.
+local function hasFactions(entries: { Types.QueueEntry }): boolean
+	for _, entry in entries do
+		if entry.faction then
+			return true
+		end
+	end
+	return false
 end
 
 -- ============================================================================
@@ -281,7 +328,13 @@ function Matchup._drainLocalQueue(self: Matchup, queueKey: string)
 		end
 
 		local subMode = entries[1].subMode
-		local matchData, consumed = Matcher.tryMatch(entries, subMode)
+		local matchData, consumed
+
+		if hasFactions(entries) then
+			matchData, consumed = Matcher.tryMatchFaction(entries, subMode, self._minBenchSize, self._benchDecayRate)
+		else
+			matchData, consumed = Matcher.tryMatch(entries, subMode)
+		end
 
 		if not matchData or not consumed then
 			break
@@ -299,9 +352,10 @@ end
 --[[
 	Read entries from MemoryStore (all servers), run matching, then:
 	1. Reserve a game server (bail if this fails — entries stay queued)
-	2. Remove consumed entries from both MemoryStore and local queue
-	3. Broadcast MatchFormed so other servers teleport their players
-	4. Fire OnMatchReady with full MatchData including reservedCode
+	2. Write match data to MatchStore (keyed by access code)
+	3. Remove consumed entries from both MemoryStore and local queue
+	4. Broadcast MatchFormed so other servers teleport their players
+	5. Fire OnMatchReady with full MatchData including reservedCode
 ]]
 function Matchup._drainRemoteQueue(self: Matchup, queueKey: string)
 	local ok, entries = self._remoteQueue:getEntries(queueKey):await()
@@ -310,19 +364,36 @@ function Matchup._drainRemoteQueue(self: Matchup, queueKey: string)
 	end
 
 	local subMode = entries[1].subMode
-	local matchData, consumed = Matcher.tryMatch(entries, subMode)
+	local matchData, consumed
+
+	if hasFactions(entries) then
+		matchData, consumed = Matcher.tryMatchFaction(entries, subMode, self._minBenchSize, self._benchDecayRate)
+	else
+		matchData, consumed = Matcher.tryMatch(entries, subMode)
+	end
 
 	if not matchData or not consumed then
 		return
 	end
 
+	-- Resolve the target placeId via callback or config default
+	local gamePlaceId = self._gamePlaceId
+	if self._gamePlaceResolver then
+		gamePlaceId = self._gamePlaceResolver(matchData.mode, matchData.subMode)
+	end
+
 	-- Reserve a server before committing — if this fails, entries stay queued
-	local reserveOk, reservedCode = Teleporter.reserveServer(self._gamePlaceId):await()
+	local reserveOk, reservedCode = Teleporter.reserveServer(gamePlaceId):await()
 	if not reserveOk then
 		logger:AtError():Log(`Failed to reserve server for match {matchData.id}`)
 		return
 	end
 	matchData.reservedCode = reservedCode
+	matchData.gamePlaceId = gamePlaceId
+
+	-- Persist match data to MemoryStore keyed by access code.
+	-- The game server reads it via game.PrivateServerId (no TeleportData needed).
+	self._matchStore:writeMatch(reservedCode, matchData)
 
 	-- Collect the entry IDs that were consumed
 	local consumedIds: { string } = {}
@@ -343,6 +414,7 @@ function Matchup._drainRemoteQueue(self: Matchup, queueKey: string)
 		matchId = matchData.id,
 		entryIds = consumedIds,
 		reservedCode = reservedCode,
+		gamePlaceId = gamePlaceId,
 	})
 
 	self.OnMatchReady:Fire(matchData)
@@ -355,7 +427,12 @@ end
 ]]
 function Matchup._handleRemoteMatch(
 	self: Matchup,
-	payload: { matchId: string, entryIds: { string }, reservedCode: string }
+	payload: {
+		matchId: string,
+		entryIds: { string },
+		reservedCode: string,
+		gamePlaceId: number?,
+	}
 )
 	local localPlayers: { Player } = {}
 	local mode, subMode = "", ""
@@ -388,12 +465,14 @@ function Matchup._handleRemoteMatch(
 			region = region,
 			createdAt = os.clock(),
 			reservedCode = payload.reservedCode,
+			gamePlaceId = payload.gamePlaceId,
 		} :: Types.MatchData)
 	end
 end
 
 -- Re-export
 Matchup.Match = Match
+Matchup.MatchStore = MatchStore
 Matchup.Teleporter = Teleporter
 Matchup.Types = Types
 

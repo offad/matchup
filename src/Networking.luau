@@ -37,7 +37,7 @@ function Networking.new(serverId: string)
 	self._subscriptions = {}
 
 	-- Fires when another server formed a match that includes players on this server.
-	-- Payload: { matchId, queueKey, entryIds, reservedCode }
+	-- Payload: { matchId, entryIds, reservedCode, gamePlaceId }
 	self.OnMatchFormed = self._trove:Construct(Signal)
 
 	return self
@@ -93,7 +93,12 @@ end
 function Networking.publishMatchFormed(
 	self: Networking,
 	queueKey: string,
-	payload: { matchId: string, entryIds: { string }, reservedCode: string }
+	payload: {
+		matchId: string,
+		entryIds: { string },
+		reservedCode: string,
+		gamePlaceId: number?,
+	}
 )
 	local topic = buildTopic(queueKey)
 

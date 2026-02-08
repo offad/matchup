@@ -60,6 +60,7 @@ local function serialize(entry: Types.QueueEntry): string
 		elo = entry.elo,
 		region = entry.region,
 		enqueuedAt = entry.enqueuedAt,
+		faction = entry.faction,
 	})
 end
 
@@ -85,6 +86,7 @@ local function deserialize(json: string): Types.QueueEntry
 		elo = data.elo,
 		region = data.region,
 		enqueuedAt = data.enqueuedAt,
+		faction = data.faction,
 	}
 end
 
