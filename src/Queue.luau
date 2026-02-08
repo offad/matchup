@@ -4,12 +4,15 @@ local Types = require(script.Parent.Types)
 local Queue = {}
 Queue.__index = Queue
 
-type Queue = {
-	-- Queues keyed by "mode:subMode:region" -> sorted array of entries (ELO ascending)
-	_queues: { [string]: { Types.QueueEntry } },
-	-- Reverse lookup: userId -> queueKey
-	_playerMap: { [number]: string },
-}
+type Queue = typeof(setmetatable(
+	{} :: {
+		-- Queues keyed by "mode:subMode:region" -> sorted array of entries (ELO ascending)
+		_queues: { [string]: { Types.QueueEntry } },
+		-- Reverse lookup: userId -> queueKey
+		_playerMap: { [number]: string },
+	},
+	Queue
+))
 
 function Queue.new()
 	local self = setmetatable({} :: any, Queue)
@@ -43,9 +46,11 @@ function Queue.insert(self: Queue, queueKey: string, entry: Types.QueueEntry)
 	end
 end
 
--- Remove the entry containing a specific player.
--- Returns the removed entry, or nil if not found.
--- If the player is in a group, the entire group entry is removed.
+--[[
+	Remove a player from the queue. 
+	If the player is in a group entry, the entire group is removed.
+	Returns the removed entry, or nil if the player wasn't queued.
+]]
 function Queue.removePlayer(self: Queue, player: Player): Types.QueueEntry?
 	local queueKey = self._playerMap[player.UserId]
 	if not queueKey then

@@ -1,10 +1,10 @@
 --!strict
 
 -- A single entry in the matchmaking queue.
--- Solo players have 1 item in `players`, groups/parties have N.
 export type QueueEntry = {
 	id: string,
 	players: { Player },
+	serverId: string,
 	mode: string,
 	subMode: string,
 	elo: number,
@@ -12,7 +12,7 @@ export type QueueEntry = {
 	enqueuedAt: number,
 }
 
--- Emitted when a match is formed. Contains the final team assignments.
+-- Emitted when a match is formed.
 export type MatchData = {
 	id: string,
 	mode: string,
@@ -20,12 +20,16 @@ export type MatchData = {
 	teams: { { Player } },
 	region: number,
 	createdAt: number,
+	reservedCode: string?, -- present when cross-server reserves a game server
 }
 
 -- Constructor config for Matchup.new().
 export type MatchupConfig = {
 	pollInterval: number?, -- seconds between match attempts (default: 2)
 	defaultElo: number?, -- ELO assigned when none is provided (default: 1000)
+	crossServer: boolean?, -- enable cross-server matching (default: true)
+	queueExpiration: number?, -- seconds before MemoryStore entries expire (default: 1200)
+	gamePlaceId: number?, -- place to reserve servers in (default: game.PlaceId)
 }
 
 return nil

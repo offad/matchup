@@ -10,9 +10,12 @@ local logger = Log.new()
 local Region = {}
 Region.__index = Region
 
-type Region = {
-	_cache: { [number]: number },
-}
+type Region = typeof(setmetatable(
+	{} :: {
+		_cache: { [number]: number },
+	},
+	Region
+))
 
 function Region.new()
 	local self = setmetatable({} :: any, Region)
@@ -20,15 +23,18 @@ function Region.new()
 	return self
 end
 
--- Resolve the geographic shard for a player.
--- Caches the result so subsequent calls are instant.
--- Falls back to -1 ("Other") on failure.
+--[[
+	Resolve the geographic region (shard ID) for a player.
+	Results are cached for future calls.
+	If the lookup fails, resolves to -1 (unknown region).
+]]
 function Region.getRegion(self: Region, player: Player)
 	local cached = self._cache[player.UserId]
 	if cached then
 		return Promise.resolve(cached)
 	end
 
+	-- Not in cache, do the lookup
 	return Promise.new(function(resolve)
 		local ok, shardId = pcall(Shards.getShardForPlayer, player)
 		if ok then

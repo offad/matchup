@@ -23,4 +23,9 @@ trace.json
 
 # Folder
 /Packages
+/scripts
+/bin
+/.vscode
 nul
+roblox.yml
+
