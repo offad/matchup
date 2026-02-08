@@ -6,6 +6,7 @@ authors = ["Oluwanifemi Fadare"]
 version = "0.1.0"
 registry = "https://github.com/UpliftGames/wally-index"
 realm = "shared"
+repository = "https://github.com/https://github.com/offad/matchup"
 
 [dependencies]
 Log = "sleitnick/log@0.1.2"
