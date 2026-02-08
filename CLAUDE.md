@@ -1,59 +1,69 @@
-# Matchup — Roblox Cross-Server Matchmaking Library
-
-## Project Overview
-Matchup is a server-side Luau matchmaking module for Roblox, distributed via Wally. It supports faction-based matchmaking (1v1v1...N factions), party/bench systems, cross-server teleportation, region-aware ping optimization, and MMR-based queue sorting.
+# Matchup — Roblox Matchmaking Library
 
 ## Tech Stack
-- **Language:** Luau (Roblox)
-- **Build:** Rojo (syncs `src/` into Roblox)
-- **Packages:** Wally (see `wally.toml` for deps)
-- **Linting:** Selene (std = roblox)
-- **Formatting:** StyLua (tabs, 120 col, Unix line endings, double quotes)
-- **Runtime:** Lune for testing/scripts outside Roblox
+- **Language:** Luau (Roblox) — `--!strict` in every file
+- **Build:** Rojo (`src/` → Roblox)
+- **Packages:** Wally — `wally install`
+- **Lint:** Selene — `selene src/`
+- **Format:** StyLua — `stylua src/` (tabs, 120 col, double quotes, Unix LF)
 
 ## Code Style
-- Tabs for indentation, 120 char line width
-- Double quotes preferred
-- `call_parentheses = "Always"` — always use parens on function calls
-- Sort requires alphabetically (StyLua `sort_requires = true`)
-- Use `--!strict` type checking at top of every file
-- Use PascalCase for types/classes, camelCase for variables/functions
-- Roblox API conventions: `self` pattern via metatables, Promise-based async
+- Tabs, 120 char width, double quotes
+- PascalCase for types/classes/public methods, camelCase for locals/privates
+- `self` pattern via metatables
+- Promise-based async (never raw `task.spawn`/`task.cancel`)
+- Sort requires alphabetically (StyLua handles this)
 
-## Architecture (Planned)
+## Architecture
 ```
 src/
-  init.luau            -- Public API, re-exports
-  Types.luau           -- All shared type definitions
-  Queue.luau           -- Queue data structure + sorted insertion
-  Party.luau           -- Party creation, bench management
-  Matcher.luau         -- Core matching algorithm (faction-aware)
-  MMR.luau             -- MMR storage, retrieval, per-mode+faction
-  Region.luau          -- Region detection + ping bucketing
-  Networking.luau      -- MessagingService cross-server pub/sub
-  Teleporter.luau      -- TeleportService reserved server logic
-  Match.luau           -- Active match state, tag-team spawn callbacks
+  init.luau      -- Matchup class: public API, orchestration
+  Types.luau     -- All shared type definitions
+  Region.luau    -- Shards wrapper, region cache per player
+  Queue.luau     -- Sorted queue data structure, player tracking
+  Matcher.luau   -- Stateless matching algorithm (first-fit, ELO-sorted)
+```
+
+## Consumer API
+```lua
+local Matchup = require(path.to.matchup)
+
+local match = Matchup.new({ pollInterval = 2, defaultElo = 1000 })
+
+match:StartMatchmaking()
+
+match:QueuePlayer(player, "Ranked", "1v1", 1200)
+match:QueuePlayer({ p1, p2 }, "Ranked", "2v2", 1300)
+
+match:StopQueue(player)
+match:StopQueue({ p1, p2 })
+
+match.OnMatchReady:Connect(function(matchData)
+    -- matchData.teams, matchData.mode, matchData.subMode, etc.
+end)
+
+match:StopMatchmaking()
+match:Destroy()
 ```
 
 ## Key Design Decisions
-- **Weakest-first default:** Sorted queue pops lowest MMR first; comparator is overridable
-- **Bench system:** Faction modes allow parties > active slot count; extras sit on bench. Regular modes (1v1, 2v2) reject oversized parties outright
-- **Tag-team callback:** Consumer provides `shouldSpawn(match, bench) -> Player?` callback; matchup calls it on elimination/event
-- **Cross-server flow:** Servers publish queue entries via MessagingService → coordinator logic picks matches → all matched players teleport to a reserved server
-- **MMR keyed by `gameMode:faction`** — consumer can override the key function
-- **Win condition:** Consumer supplies `checkWin(match) -> Faction?` callback
+- **Sub-mode string IS the config**: "1v1" parses to teamSize=1, numTeams=2. No separate mode registration.
+- **Weakest-first**: Queue sorted by ELO ascending; lowest-rated players match first.
+- **Groups stay together**: First-fit team assignment keeps party members on the same team.
+- **Group validation**: Group size must be ≤ team size; rejected at queue time.
+- **Region partitioning**: Queues keyed by `mode:subMode:region`. Players only match within their shard.
+- **Promise-based loop**: Matchmaking poll uses `Promise.defer` + `Promise.delay`, cancellable via `:cancel()`.
 
-## Dependencies (from wally.toml)
-- `log` — structured logging
-- `promise` — async/Promise pattern
-- `signal` — event/signal system
-- `shards` — cross-server data coordination
-- `taskQueue` — deferred task batching
-- `trove` — cleanup/destructor management
+## Dependencies (wally.toml)
+- `Log` — structured logging
+- `Promise` — async/Promise (used for all async ops)
+- `Signal` — event signals (OnMatchReady, OnPlayerQueued, OnPlayerDequeued)
+- `Shards` — geographic shard detection
+- `TaskQueue` — deferred task batching (reserved for future cross-server)
+- `Trove` — cleanup/destructor management
 
-## Commands
-- `wally install` — install deps into `Packages/`
-- `rojo serve` — start Rojo dev server
-- `selene src/` — lint
-- `stylua src/` — format
-- `lune run <script>` — run Lune test scripts
+## Planned (not yet implemented)
+- Cross-server via MemoryStoreService + MessagingService
+- TeleportService reserved server flow
+- Game server side (GetGameData, StartGame, UpdateRatings)
+- Faction/bench system for tag-team modes
